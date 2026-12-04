@@ -51,6 +51,41 @@ const supabase = createClient(cfg.url, cfg.publishableKey, { global: {fetch: aut
 let currentUser = null, timer = 0, poller = 0, applyingRemote = false, syncEnabled = false, lastCloudUpdate = '';
 let accountEpoch = 0, accountReady = false, authEventVersion = 0, restoreBusy = false;
 let writeQueue=Promise.resolve();
+let queuedWrites=0,retryAfter=0,retryFailures=0,pendingDrain=null;
+const attemptKey=id=>'moikabinet_inflight:'+id;
+function deferRetry(){retryAfter=Date.now()+Math.min(60000,2000*2**Math.min(retryFailures++,5));}
+function waitingForConnection(){setStatus('Сохранено на устройстве. Ожидаю связь для отправки в облако.',true);}
+// Persist the identity of an uncertain write, independently of newer local edits.
+// A readback may acknowledge that exact write; it must never rebase on a foreign edit.
+async function reconcileAttempt(id,epoch,knownRow){
+  const attempt=readJson(attemptKey(id));if(!attempt)return true;
+  let row=knownRow;
+  if(row===undefined){const result=await supabase.from('cabinet_state').select('snapshot,updated_at').eq('user_id',id).maybeSingle();if(!isCurrent(id,epoch))return false;if(result.error)throw result.error;row=result.data;}
+  if(!isCurrent(id,epoch))return false;
+  if(row?.snapshot&&Date.parse(row.updated_at)===Date.parse(attempt.updated_at)&&stableSnapshot(row.snapshot)===stableSnapshot(JSON.parse(attempt.serialized))){
+    branchVersions.set(attempt.branch,row.updated_at);lastCloudUpdate=row.updated_at;
+    if(branchVersions.get(normalBranch)===attempt.baseVersion)branchVersions.set(normalBranch,row.updated_at);
+    const meta=readJson(metaKey(id));
+    if(meta?.branch===attempt.branch&&meta.baseVersion===attempt.baseVersion)localStorage.setItem(metaKey(id),JSON.stringify({...meta,baseVersion:row.updated_at}));
+    if(localStorage.getItem(pendingKey(id))===attempt.serialized){localStorage.removeItem(pendingKey(id));localStorage.removeItem(metaKey(id));}
+    localStorage.removeItem(attemptKey(id));return 'confirmed';
+  }
+  if((row?.updated_at||null)===attempt.baseVersion){localStorage.removeItem(attemptKey(id));return true;}
+  flagConflict(id,attempt.baseVersion,row?.updated_at||null);return false;
+}
+async function resumePending(force=false){
+  if(!currentUser||!accountReady||!syncEnabled||syncConflict||restoreBusy||timer||queuedWrites||pendingDrain||(!force&&Date.now()<retryAfter))return;
+  const id=currentUser.id,epoch=accountEpoch,serialized=localStorage.getItem(pendingKey(id));if(!serialized)return;
+  if(globalThis.navigator?.onLine===false){waitingForConnection();return;}
+  const meta=readJson(metaKey(id));
+  if(!meta||meta.id!==id){flagConflict(id,meta?.baseVersion||null);return;}
+  const task={id,epoch};pendingDrain=task;
+  try{setStatus('Отправляю сохранённые изменения…');return await saveSnapshot(id,epoch,serialized,false,{...meta,id,epoch});}
+  finally{if(pendingDrain===task)pendingDrain=null;}
+}
+window.addEventListener?.('online',()=>{retryAfter=0;return resumePending(true);});
+window.addEventListener?.('offline',()=>{if(currentUser&&localStorage.getItem(pendingKey(currentUser.id)))waitingForConnection();});
+document.addEventListener?.('visibilitychange',()=>{if(document.visibilityState==='visible')void resumePending();});
 let syncConflict=false,editContext=null,normalBranch='',branchCounter=0;
 const branchVersions=new Map();
 const metaKey=id=>'moikabinet_pending_version:'+id;
@@ -103,7 +138,7 @@ function markPendingVersion(serialized,context=normalContext()){
   localStorage.setItem(pendingKey(context.id),serialized);
 }
 async function loadLatest(){
-  if(!currentUser||!accountReady||restoreBusy)return{confirmed:false,error:'Дождись загрузки аккаунта.'};
+  if(!currentUser||!accountReady||restoreBusy||queuedWrites||pendingDrain)return{confirmed:false,error:'Дождись загрузки аккаунта и завершения отправки.'};
   const id=currentUser.id,epoch=accountEpoch;
   try{
     captureEditorDraft();
@@ -113,7 +148,7 @@ async function loadLatest(){
     const {data:row,error}=await supabase.from('cabinet_state').select('snapshot,updated_at').eq('user_id',id).maybeSingle();
     if(!isCurrent(id,epoch))return{confirmed:false,error:'Аккаунт сменился.'};
     if(error)throw error;if(!row?.snapshot)throw new Error('Облачная копия не найдена. Ваши правки сохранены локально.');
-    clearTimeout(timer);timer=0;localStorage.removeItem(pendingKey(id));localStorage.removeItem(metaKey(id));localStorage.removeItem(conflictKey(id));localStorage.removeItem(formDraftKey(id));
+    clearTimeout(timer);timer=0;localStorage.removeItem(pendingKey(id));localStorage.removeItem(metaKey(id));localStorage.removeItem(conflictKey(id));localStorage.removeItem(formDraftKey(id));localStorage.removeItem(attemptKey(id));
     syncConflict=false;adoptVersion(row.updated_at);applySnapshot(id,row.snapshot);setStatus('Свежая версия загружена. Предыдущие правки сохранены отдельно.');conflictPanel(true);return{confirmed:true};
   }catch(error){return{confirmed:false,error:'Свежую версию не удалось загрузить: '+error.message+'. Ваши правки не удалены.'};}
 }
@@ -128,6 +163,7 @@ function resetAccount(user=null){
   try{captureEditorDraft()}catch{}
   ++accountEpoch; accountReady=false; syncEnabled=false; applyingRemote=false;
   restoreBusy=false;syncConflict=false;editContext=null;normalBranch='';branchVersions.clear();
+  retryAfter=0;retryFailures=0;
   clearTimeout(timer);timer=0;clearInterval(poller);poller=0;lastCloudUpdate='';
   currentUser=user;
   document.getElementById('cloudSetup')?.remove();
@@ -220,6 +256,7 @@ async function hydrate(user) {
     const {data:row,error}=await supabase.from('cabinet_state').select('snapshot,updated_at').eq('user_id',id).maybeSingle();
     if(!isCurrent(id,epoch))return;
     if(error)throw error;
+    const recovered=await reconcileAttempt(id,epoch,row);if(!isCurrent(id,epoch))return;
     let pending=localStorage.getItem(pendingKey(id));
     const meta=readJson(metaKey(id)),savedConflict=readJson(conflictKey(id));
     if(pending&&row?.snapshot&&stableSnapshot(JSON.parse(pending))===stableSnapshot(row.snapshot)){
@@ -227,7 +264,7 @@ async function hydrate(user) {
     }
     const ownLocal=localStorage.getItem(cacheKey(id))||(id===cfg.legacyOwnerId?localStorage.getItem('moikabinet_legacy:'+id):null);
     const stalePending=!!pending&&(!meta||meta.baseVersion!==(row?.updated_at||null));
-    const hasConflict=stalePending||(!pending&&!!savedConflict);
+    const hasConflict=!recovered||stalePending||(!pending&&!!savedConflict);
     const snapshot=pending?JSON.parse(pending):hasConflict&&ownLocal?JSON.parse(ownLocal):row?.snapshot||(ownLocal?JSON.parse(ownLocal):{});
     adoptVersion(pending?(meta?.baseVersion||null):(row?.updated_at||null));
     applySnapshot(id,snapshot);accountReady=true;
@@ -244,7 +281,8 @@ async function hydrate(user) {
 function startPolling(){
   clearInterval(poller);const id=currentUser.id,epoch=accountEpoch;
   poller=setInterval(async()=>{
-    if(!isCurrent(id,epoch)||!syncEnabled||syncConflict||restoreBusy||timer||localStorage.getItem(pendingKey(id)))return;
+    if(!isCurrent(id,epoch)||!syncEnabled||syncConflict||restoreBusy||timer||queuedWrites)return;
+    if(localStorage.getItem(pendingKey(id))){await resumePending();return;}
     try{
       const {data:fresh,error}=await supabase.from('cabinet_state').select('snapshot,updated_at').eq('user_id',id).maybeSingle();
       if(!isCurrent(id,epoch)||localStorage.getItem(pendingKey(id)))return;
@@ -267,20 +305,29 @@ function initialSyncChoice(user){
   wrap.querySelector('#cloudImport').addEventListener('click',async e=>{if(!isCurrent(user.id,epoch)||!accountReady)return;const button=e.currentTarget;button.disabled=true;syncEnabled=true;await saveSnapshot(user.id,epoch,JSON.stringify(getData()));if(!isCurrent(user.id,epoch))return;button.disabled=false;if(localStorage.getItem(pendingKey(user.id))){wrap.querySelector('#cloudSetupMsg').textContent='Облако не подтвердило сохранение. Локальная копия сохранена.';return;}wrap.remove();startPolling();});
 }
 function saveSnapshot(id,epoch,serialized,verify=false,context=normalContext()){
-  const task=writeQueue.then(()=>writeSnapshot(id,epoch,serialized,verify,context));
+  ++queuedWrites;
+  const task=writeQueue.then(()=>writeSnapshot(id,epoch,serialized,verify,context)).finally(()=>{--queuedWrites;});
   writeQueue=task.catch(()=>{});return task;
 }
 async function writeSnapshot(id,epoch,serialized,verify=false,context=normalContext()){
   if(!isCurrent(id,epoch)||!accountReady||!syncEnabled)return{confirmed:false,attempted:false,error:'Аккаунт сменился или облако не подключено.'};
   if(syncConflict){conflictPanel();return{confirmed:false,attempted:false,conflict:true,error:'Версия устарела. Правки сохранены локально.'};}
   // A newer edit may already be pending while this older write was queued.
-  const baseVersion=expectedVersion(context);
-  const updated_at=new Date(Math.max(Date.now(),baseVersion?Date.parse(baseVersion)+1:0)).toISOString();
   let attempted=false;
   try{
     if(!localStorage.getItem(pendingKey(id)))localStorage.setItem(pendingKey(id),serialized);
-    attempted=true;
+    if(globalThis.navigator?.onLine===false){waitingForConnection();deferRetry();return{confirmed:false,attempted:false,error:'Нет соединения. Изменения сохранены на устройстве.'};}
+    const reconciled=await reconcileAttempt(id,epoch);
+    if(!reconciled)return{confirmed:false,attempted:false,conflict:syncConflict};
+    if(!isCurrent(id,epoch))return{confirmed:false,attempted:false};
+    // A readback of a lost response may have acknowledged this exact snapshot.
+    if(!localStorage.getItem(pendingKey(id))&&reconciled==='confirmed'){retryAfter=0;retryFailures=0;setStatus('Синхронизировано · '+new Date().toLocaleTimeString('ru-RU'));return{confirmed:true,attempted:false};}
+    if(!localStorage.getItem(pendingKey(id)))localStorage.setItem(pendingKey(id),serialized);
+    const baseVersion=expectedVersion(context);
+    const updated_at=new Date(Math.max(Date.now(),baseVersion?Date.parse(baseVersion)+1:0)).toISOString();
     if(!localStorage.getItem(metaKey(id)))localStorage.setItem(metaKey(id),JSON.stringify({...context,baseVersion}));
+    localStorage.setItem(attemptKey(id),JSON.stringify({serialized,baseVersion,updated_at,branch:context.branch}));
+    attempted=true;
     const table=supabase.from('cabinet_state');
     const mutation=baseVersion===null?table.insert({user_id:id,snapshot:JSON.parse(serialized),updated_at}):table.update({snapshot:JSON.parse(serialized),updated_at}).eq('user_id',id).eq('updated_at',baseVersion);
     const {data:written,error}=await mutation.select('snapshot,updated_at');
@@ -301,12 +348,15 @@ async function writeSnapshot(id,epoch,serialized,verify=false,context=normalCont
       if(stableSnapshot(fresh?.snapshot)!==stableSnapshot(JSON.parse(serialized))){flagConflict(id,baseVersion,fresh?.updated_at||null);return{confirmed:false,attempted,conflict:true,error:'После записи данные изменились. Файл сохранён локально.'};}
       row=fresh;
     }
+    if(!row.updated_at||stableSnapshot(row.snapshot)!==stableSnapshot(JSON.parse(serialized)))throw new Error('Сервер не подтвердил содержимое записи.');
     branchVersions.set(context.branch,row.updated_at);lastCloudUpdate=row.updated_at;
+    if(branchVersions.get(normalBranch)===baseVersion)branchVersions.set(normalBranch,row.updated_at);
+    localStorage.removeItem(attemptKey(id));retryAfter=0;retryFailures=0;
     if(localStorage.getItem(pendingKey(id))===serialized){localStorage.removeItem(pendingKey(id));localStorage.removeItem(metaKey(id));localStorage.removeItem(conflictKey(id));}
     else{const next=readJson(metaKey(id));if(next?.branch===context.branch&&next.baseVersion===baseVersion)localStorage.setItem(metaKey(id),JSON.stringify({...next,baseVersion:row.updated_at}));}
-    setStatus('Синхронизировано · '+new Date().toLocaleTimeString('ru-RU'));
+    setStatus(localStorage.getItem(pendingKey(id))?'Новые изменения сохранены на устройстве. Ожидаю отправку…':'Синхронизировано · '+new Date().toLocaleTimeString('ru-RU'));
     return{confirmed:true,attempted};
-  }catch(error){if(isCurrent(id,epoch))setStatus('Облачное сохранение не удалось: '+error.message,true);return{confirmed:false,attempted,error:error.message};}
+  }catch(error){if(isCurrent(id,epoch)){deferRetry();waitingForConnection();}return{confirmed:false,attempted,error:error.message};}
 }
 window.CABINET_SYNC={
   canWrite(){return !!currentUser&&accountReady&&!restoreBusy;},

@@ -5,9 +5,9 @@ const clone=x=>JSON.parse(JSON.stringify(x));
 const A='qa-a',B='qa-b',legacyOwner='aaa22552-7bad-4c95-afd3-22d25bab743c';
 const example=label=>({clients:[{id:label,name:label}],services:[{id:label,name:label}],appointments:[{id:label,clientId:label}]});
 function browser(server,storage=new Map()){
- const nodes=new Map(),timers=new Map(),polls=new Map(),writes=[];let n=0,readOverride;
+ const nodes=new Map(),timers=new Map(),polls=new Map(),writes=[],events=new Map();let n=0,readOverride;
  const node=()=>{const children=new Map(),handlers=new Map();return{style:{},dataset:{},disabled:false,append(){},querySelector(key){if(!children.has(key))children.set(key,node());return children.get(key)},addEventListener(event,handler){handlers.set(event,handler)},click(){if(!this.disabled)return handlers.get('click')?.()},setAttribute(){},focus(){},remove(){}}};
- const context={cfg:{legacyOwnerId:legacyOwner},window:{},document:{getElementById(id){return nodes.get(id)||null},createElement(){const el=node();el.remove=()=>nodes.delete(el.id);return el},head:{append(){}},body:{append(el){nodes.set(el.id,el)}}},localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)},sessionStorage:{removeItem(){}},setStatus(){},setTimeout(fn){timers.set(++n,fn);return n},clearTimeout(id){timers.delete(id)},setInterval(fn){polls.set(++n,fn);return n},clearInterval(id){polls.delete(id)},Promise,Date,JSON,console};
+ const context={cfg:{legacyOwnerId:legacyOwner},window:{addEventListener:(key,handler)=>events.set(key,handler)},document:{getElementById(id){return nodes.get(id)||null},createElement(){const el=node();el.remove=()=>nodes.delete(el.id);return el},head:{append(){}},body:{append(el){nodes.set(el.id,el)}}},localStorage:{getItem:k=>storage.get(k)??null,setItem:(k,v)=>storage.set(k,String(v)),removeItem:k=>storage.delete(k)},sessionStorage:{removeItem(){}},setStatus(){},setTimeout(fn){timers.set(++n,fn);return n},clearTimeout(id){timers.delete(id)},setInterval(fn){polls.set(++n,fn);return n},clearInterval(id){polls.delete(id)},Promise,Date,JSON,console};
  context.window.__cabinetGetData=()=>context.visible;
  context.window.__cabinetActivate=(id,value)=>{context.visible={clients:[],services:[],appointments:[],...clone(value)};context.active=id;if(id)storage.set('moikabinet_v1:'+id,JSON.stringify(context.visible))};
  context.supabase={auth:{async signOut(){return{error:null}}},from(){
@@ -15,7 +15,7 @@ function browser(server,storage=new Map()){
  update(row){const filters={};return{eq(k,v){filters[k]=v;return this},async select(){const prior=server.get(filters.user_id);if(!prior||prior.updated_at!==filters.updated_at)return{data:[],error:null};writes.push(clone({...row,user_id:filters.user_id}));server.set(filters.user_id,clone(row));return{data:[clone(row)],error:null}}}},
  insert(row){return{async select(){if(server.has(row.user_id))return{data:null,error:{code:'23505',message:'duplicate'}};writes.push(clone(row));server.set(row.user_id,{snapshot:clone(row.snapshot),updated_at:row.updated_at});return{data:[clone(row)],error:null}}}}};return table;}};
  vm.createContext(context);vm.runInContext(core+';window.qa={hydrate,startPolling,resetAccount,getEpoch:()=>accountEpoch};',context);
- return{ctx:context,storage,writes,polls,timers,api:context.window.CABINET_SYNC,hydrate:id=>context.window.qa.hydrate(id?{id}:null),override(fn){readOverride=fn},async flush(){for(const [id,fn]of [...timers]){timers.delete(id);await fn()}}};
+ return{ctx:context,storage,writes,polls,timers,events,api:context.window.CABINET_SYNC,hydrate:id=>context.window.qa.hydrate(id?{id}:null),override(fn){readOverride=fn},async flush(){for(const [id,fn]of [...timers]){timers.delete(id);await fn()}}};
 }
 (async()=>{
  const server=new Map([[A,{snapshot:example('A-private'),updated_at:'2026-01-01T00:00:00Z'}]]);
